@@ -1,41 +1,163 @@
 """Translate Telegram message text to Malayalam."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
 import logging
 import os
+import sys
+from functools import lru_cache
 from pathlib import Path
+
+import httpx
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 logger = logging.getLogger("bot.translate")
 
-SYSTEM_PROMPT = (Path(__file__).parent / "prompts" / "translate.txt").read_text(encoding="utf-8")
+PROMPTS_DIR = Path(__file__).parent / "prompts"
+DEFAULT_PROMPT = "translate"
+MODEL = os.getenv("GEMINI_TRANSLATE_MODEL", "models/gemini-3.5-flash-lite")
+TIMEOUT_MS = 120_000
+MAX_RETRIES = 2
+RETRY_BASE_DELAY = 2.0
+RETRYABLE_CLIENT_CODES = {408, 429}
 
-# Validate API key at import time
-if not os.getenv("GOOGLE_API_KEY") and not os.getenv("GEMINI_API_KEY"):
-    logger.warning("No GOOGLE_API_KEY or GEMINI_API_KEY found — Gemini calls will fail")
-
-client = genai.Client(http_options={"timeout": 120_000})
-MODEL = "models/gemini-3.5-flash-lite"
 CONFIG = types.GenerateContentConfig(
     thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MEDIUM),
 )
 
 
-async def convert_to_malayalam(text: str) -> str:
+class TranslationError(RuntimeError):
+    """Raised when a translation cannot be produced."""
+
+
+@lru_cache
+def load_prompt(name: str = DEFAULT_PROMPT) -> str:
+    """Load a system prompt from prompts/<name>.txt."""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        raise ValueError(f"Invalid prompt name: {name!r}")
+    path = PROMPTS_DIR / f"{name}.txt"
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        available = ", ".join(available_prompts()) or "none"
+        raise ValueError(f"Unknown prompt {name!r} (available: {available})") from None
+    if not text:
+        raise ValueError(f"Prompt file is empty: {path}")
+    return text
+
+
+def available_prompts() -> list[str]:
+    return sorted(p.stem for p in PROMPTS_DIR.glob("*.txt"))
+
+
+# Kept for backwards compatibility with code importing SYSTEM_PROMPT.
+SYSTEM_PROMPT = load_prompt(DEFAULT_PROMPT)
+
+_client: genai.Client | None = None
+
+
+def get_client() -> genai.Client:
+    """Create the Gemini client lazily so importing this module never fails."""
+    global _client
+    if _client is None:
+        if not os.getenv("GOOGLE_API_KEY") and not os.getenv("GEMINI_API_KEY"):
+            raise TranslationError("No GOOGLE_API_KEY or GEMINI_API_KEY set")
+        _client = genai.Client(http_options={"timeout": TIMEOUT_MS})
+    return _client
+
+
+def _is_retryable(exc: Exception) -> bool:
+    if isinstance(exc, errors.ServerError):
+        return True
+    if isinstance(exc, errors.ClientError):
+        return exc.code in RETRYABLE_CLIENT_CODES
+    return isinstance(exc, (TimeoutError, ConnectionError, httpx.TransportError))
+
+
+async def convert_to_malayalam(
+    text: str,
+    *,
+    prompt: str = DEFAULT_PROMPT,
+    client: genai.Client | None = None,
+    max_retries: int = MAX_RETRIES,
+) -> str:
     """Translate plain text to Malayalam.
 
+    ``prompt`` selects a file in prompts/ (e.g. "translate", "translate_khutbah").
+    Transient errors (5xx, 429, timeouts) are retried with exponential backoff.
+
     Returns the translated Malayalam text.
-    Raises RuntimeError on failure.
+    Raises ValueError for invalid input, TranslationError (a RuntimeError) on failure.
     """
-    logger.info("Translating text: text_len=%d", len(text))
-    response = await client.aio.models.generate_content(
-        model=MODEL,
-        contents=[SYSTEM_PROMPT, f"Input Text to Convert:\n\n{text}"],
-        config=CONFIG,
+    if not isinstance(text, str):
+        raise TypeError(f"text must be str, not {type(text).__name__}")
+    if not text.strip():
+        raise ValueError("text is empty")
+
+    system_prompt = load_prompt(prompt)
+    client = client or get_client()
+    contents = [system_prompt, f"Input Text to Convert:\n\n{text}"]
+
+    logger.info("Translating text: text_len=%d prompt=%s", len(text), prompt)
+    for attempt in range(max_retries + 1):
+        try:
+            response = await client.aio.models.generate_content(
+                model=MODEL, contents=contents, config=CONFIG
+            )
+            break
+        except Exception as e:
+            if attempt < max_retries and _is_retryable(e):
+                delay = RETRY_BASE_DELAY * 2**attempt
+                logger.warning(
+                    "Gemini call failed (%s), retry %d/%d in %.0fs",
+                    e,
+                    attempt + 1,
+                    max_retries,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            logger.error("Gemini call failed: %s", e)
+            raise TranslationError(f"Gemini request failed: {e}") from e
+
+    result = (response.text or "").strip()
+    if not result:
+        reason = _finish_reason(response)
+        logger.error("Gemini returned empty response (finish_reason=%s)", reason)
+        raise TranslationError(f"Gemini returned empty response (finish_reason={reason})")
+
+    logger.info("Translated text length: %d", len(result))
+    return result
+
+
+def _finish_reason(response) -> str | None:
+    try:
+        reason = response.candidates[0].finish_reason
+    except (AttributeError, IndexError, TypeError):
+        return None
+    return getattr(reason, "name", None) or (str(reason) if reason else None)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Translate text to Malayalam with Gemini.")
+    parser.add_argument("text", nargs="*", help="text to translate (default: read stdin)")
+    parser.add_argument(
+        "-p", "--prompt", default=DEFAULT_PROMPT, help=f"prompt name in prompts/ ({DEFAULT_PROMPT})"
     )
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING)
 
-    if not response.text:
-        logger.error("Gemini returned empty response")
-        raise RuntimeError("Gemini returned empty response")
+    text = " ".join(args.text) if args.text else sys.stdin.read()
+    try:
+        print(asyncio.run(convert_to_malayalam(text, prompt=args.prompt)))
+    except (ValueError, TranslationError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
 
-    logger.info("Translated text length: %d", len(response.text))
-    return response.text.strip()
+
+if __name__ == "__main__":
+    sys.exit(main())
