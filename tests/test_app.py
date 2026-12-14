@@ -57,6 +57,13 @@ async def test_empty_input_rejected(text):
     client.aio.models.generate_content.assert_not_awaited()
 
 
+async def test_negative_max_retries_rejected():
+    client = make_client("x")
+    with pytest.raises(ValueError, match="max_retries"):
+        await app.convert_to_malayalam("text", client=client, max_retries=-1)
+    client.aio.models.generate_content.assert_not_awaited()
+
+
 async def test_non_string_rejected():
     with pytest.raises(TypeError):
         await app.convert_to_malayalam(None, client=make_client("x"))

@@ -18,7 +18,7 @@ logger = logging.getLogger("bot.translate")
 
 PROMPTS_DIR = Path(__file__).parent / "prompts"
 DEFAULT_PROMPT = "translate"
-MODEL = os.getenv("GEMINI_TRANSLATE_MODEL", "models/gemini-3.5-flash-lite")
+MODEL = os.getenv("GEMINI_TRANSLATE_MODEL", "gemini-flash-lite-latest")
 TIMEOUT_MS = 120_000
 MAX_RETRIES = 2
 RETRY_BASE_DELAY = 2.0
@@ -96,6 +96,8 @@ async def convert_to_malayalam(
         raise TypeError(f"text must be str, not {type(text).__name__}")
     if not text.strip():
         raise ValueError("text is empty")
+    if max_retries < 0:
+        raise ValueError(f"max_retries must be >= 0, not {max_retries}")
 
     system_prompt = load_prompt(prompt)
     client = client or get_client()
