@@ -1,0 +1,173 @@
+"""Tests for app.py. The Gemini client is always mocked; no network calls."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+from google.genai import errors
+
+import app
+
+
+def make_client(*results):
+    """Fake genai.Client whose aio.models.generate_content yields results in order."""
+    client = MagicMock()
+    side_effect = [
+        r if isinstance(r, Exception) else SimpleNamespace(text=r, candidates=[]) for r in results
+    ]
+    client.aio.models.generate_content = AsyncMock(side_effect=side_effect)
+    return client
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(app.asyncio, "sleep", sleep)
+    return sleep
+
+
+@pytest.fixture(autouse=True)
+def reset_client(monkeypatch):
+    monkeypatch.setattr(app, "_client", None)
+
+
+async def test_translate_success_strips_and_sends_prompt():
+    client = make_client("  സമാധാനം  \n")
+    assert await app.convert_to_malayalam("Peace", client=client) == "സമാധാനം"
+    kwargs = client.aio.models.generate_content.await_args.kwargs
+    assert kwargs["model"] == app.MODEL
+    assert kwargs["contents"] == [app.SYSTEM_PROMPT, "Input Text to Convert:\n\nPeace"]
+    assert kwargs["config"] is app.CONFIG
+
+
+async def test_translate_khutbah_prompt():
+    client = make_client("ഖുത്ബ")
+    await app.convert_to_malayalam("text", prompt="translate_khutbah", client=client)
+    contents = client.aio.models.generate_content.await_args.kwargs["contents"]
+    assert contents[0] == app.load_prompt("translate_khutbah")
+    assert contents[0] != app.SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize("text", ["", "   \n\t"])
+async def test_empty_input_rejected(text):
+    client = make_client("x")
+    with pytest.raises(ValueError):
+        await app.convert_to_malayalam(text, client=client)
+    client.aio.models.generate_content.assert_not_awaited()
+
+
+async def test_non_string_rejected():
+    with pytest.raises(TypeError):
+        await app.convert_to_malayalam(None, client=make_client("x"))
+
+
+@pytest.mark.parametrize("bad", ["nope", "../secret", "a/b", ".hidden", ""])
+async def test_unknown_or_unsafe_prompt(bad):
+    with pytest.raises(ValueError):
+        await app.convert_to_malayalam("hi", prompt=bad, client=make_client("x"))
+
+
+@pytest.mark.parametrize("empty", [None, "", "   "])
+async def test_empty_response_raises(empty):
+    with pytest.raises(app.TranslationError, match="empty response"):
+        await app.convert_to_malayalam("hi", client=make_client(empty))
+
+
+async def test_empty_response_reports_finish_reason():
+    client = MagicMock()
+    reason = SimpleNamespace(name="SAFETY")
+    response = SimpleNamespace(text=None, candidates=[SimpleNamespace(finish_reason=reason)])
+    client.aio.models.generate_content = AsyncMock(return_value=response)
+    with pytest.raises(app.TranslationError, match="SAFETY"):
+        await app.convert_to_malayalam("hi", client=client)
+
+
+def test_translation_error_is_runtime_error():
+    # Callers that caught RuntimeError keep working.
+    assert issubclass(app.TranslationError, RuntimeError)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        errors.ServerError(503, {"error": {"message": "overloaded"}}),
+        errors.ClientError(429, {"error": {"message": "rate limited"}}),
+        httpx.ReadTimeout("timeout"),
+        TimeoutError(),
+    ],
+)
+async def test_transient_errors_are_retried(exc, no_sleep):
+    client = make_client(exc, "ശരി")
+    assert await app.convert_to_malayalam("ok", client=client) == "ശരി"
+    assert client.aio.models.generate_content.await_count == 2
+    no_sleep.assert_awaited_once_with(app.RETRY_BASE_DELAY)
+
+
+async def test_retries_exhausted(no_sleep):
+    err = errors.ServerError(500, {"error": {"message": "boom"}})
+    client = make_client(err, err, err)
+    with pytest.raises(app.TranslationError) as info:
+        await app.convert_to_malayalam("ok", client=client, max_retries=2)
+    assert info.value.__cause__ is err
+    assert client.aio.models.generate_content.await_count == 3
+    assert [c.args[0] for c in no_sleep.await_args_list] == [2.0, 4.0]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [errors.ClientError(400, {"error": {"message": "bad request"}}), KeyError("x")],
+)
+async def test_non_retryable_errors_fail_fast(exc, no_sleep):
+    client = make_client(exc, "unused")
+    with pytest.raises(app.TranslationError):
+        await app.convert_to_malayalam("ok", client=client)
+    assert client.aio.models.generate_content.await_count == 1
+    no_sleep.assert_not_awaited()
+
+
+def test_get_client_requires_api_key(monkeypatch):
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(app.TranslationError, match="API_KEY"):
+        app.get_client()
+
+
+def test_get_client_is_lazy_and_cached(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    created = []
+    monkeypatch.setattr(app.genai, "Client", lambda **kw: created.append(kw) or object())
+    assert app.get_client() is app.get_client()
+    assert created == [{"http_options": {"timeout": app.TIMEOUT_MS}}]
+
+
+async def test_uses_default_client(monkeypatch):
+    client = make_client("ok")
+    monkeypatch.setattr(app, "get_client", lambda: client)
+    assert await app.convert_to_malayalam("hi") == "ok"
+
+
+def test_available_prompts():
+    assert {"translate", "translate_khutbah"} <= set(app.available_prompts())
+
+
+def test_main_with_args(monkeypatch, capsys):
+    monkeypatch.setattr(app, "get_client", lambda: make_client("മലയാളം"))
+    assert app.main(["Hello", "world"]) == 0
+    assert capsys.readouterr().out.strip() == "മലയാളം"
+
+
+def test_main_reads_stdin(monkeypatch, capsys):
+    client = make_client("ok")
+    monkeypatch.setattr(app, "get_client", lambda: client)
+    monkeypatch.setattr(app.sys, "stdin", SimpleNamespace(read=lambda: "from stdin"))
+    assert app.main(["-p", "translate_khutbah"]) == 0
+    contents = client.aio.models.generate_content.await_args.kwargs["contents"]
+    assert contents[1].endswith("from stdin")
+
+
+def test_main_reports_errors(monkeypatch, capsys):
+    monkeypatch.setattr(app, "get_client", lambda: make_client(None))
+    assert app.main(["hi"]) == 1
+    assert "error:" in capsys.readouterr().err
