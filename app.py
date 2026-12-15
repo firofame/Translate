@@ -36,7 +36,7 @@ class TranslationError(RuntimeError):
 @lru_cache
 def load_prompt(name: str = DEFAULT_PROMPT) -> str:
     """Load a system prompt from prompts/<name>.txt."""
-    if not name or "/" in name or "\\" in name or name.startswith("."):
+    if not name or "/" in name or "\\" in name or "\x00" in name or name.startswith("."):
         raise ValueError(f"Invalid prompt name: {name!r}")
     path = PROMPTS_DIR / f"{name}.txt"
     try:
@@ -152,8 +152,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING)
 
-    text = " ".join(args.text) if args.text else sys.stdin.read()
     try:
+        # Reading stdin can fail with UnicodeDecodeError (a ValueError) on
+        # non-UTF-8 input; keep it inside the try so it is reported, not raised.
+        text = " ".join(args.text) if args.text else sys.stdin.read()
         print(asyncio.run(convert_to_malayalam(text, prompt=args.prompt)))
     except (ValueError, TranslationError) as e:
         print(f"error: {e}", file=sys.stderr)

@@ -178,3 +178,70 @@ def test_main_reports_errors(monkeypatch, capsys):
     monkeypatch.setattr(app, "get_client", lambda: make_client(None))
     assert app.main(["hi"]) == 1
     assert "error:" in capsys.readouterr().err
+
+
+def test_main_stdin_decode_error_is_reported_not_raised(monkeypatch, capsys):
+    def bad_read():
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(app.sys, "stdin", SimpleNamespace(read=bad_read))
+    assert app.main([]) == 1
+    assert "error:" in capsys.readouterr().err
+
+
+def test_main_empty_stdin(monkeypatch, capsys):
+    client = make_client("unused")
+    monkeypatch.setattr(app, "get_client", lambda: client)
+    monkeypatch.setattr(app.sys, "stdin", SimpleNamespace(read=lambda: "  \n"))
+    assert app.main([]) == 1
+    assert "error: text is empty" in capsys.readouterr().err
+    client.aio.models.generate_content.assert_not_awaited()
+
+
+@pytest.mark.parametrize("bad", ["translate\x00", "translate/x", "..\\secret"])
+def test_prompt_name_with_nul_or_separator_rejected(bad):
+    with pytest.raises(ValueError, match="Invalid prompt name"):
+        app.load_prompt(bad)
+
+
+async def test_empty_response_without_candidates():
+    client = MagicMock()
+    client.aio.models.generate_content = AsyncMock(
+        return_value=SimpleNamespace(text=None, candidates=None)
+    )
+    with pytest.raises(app.TranslationError, match="empty response"):
+        await app.convert_to_malayalam("hi", client=client)
+
+
+async def test_client_error_408_is_retried(no_sleep):
+    err = errors.ClientError(408, {"error": {"message": "request timeout"}})
+    client = make_client(err, "ശരി")
+    assert await app.convert_to_malayalam("ok", client=client) == "ശരി"
+    assert client.aio.models.generate_content.await_count == 2
+
+
+async def test_client_error_404_fails_fast(no_sleep):
+    err = errors.ClientError(404, {"error": {"message": "not found"}})
+    client = make_client(err, "unused")
+    with pytest.raises(app.TranslationError):
+        await app.convert_to_malayalam("ok", client=client)
+    assert client.aio.models.generate_content.await_count == 1
+    no_sleep.assert_not_awaited()
+
+
+async def test_no_retries_when_max_retries_zero(no_sleep):
+    err = errors.ServerError(503, {"error": {"message": "overloaded"}})
+    client = make_client(err, "unused")
+    with pytest.raises(app.TranslationError):
+        await app.convert_to_malayalam("ok", client=client, max_retries=0)
+    assert client.aio.models.generate_content.await_count == 1
+    no_sleep.assert_not_awaited()
+
+
+def test_get_client_accepts_google_api_key(monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    created = []
+    monkeypatch.setattr(app.genai, "Client", lambda **kw: created.append(kw) or object())
+    assert app.get_client() is not None
+    assert created == [{"http_options": {"timeout": app.TIMEOUT_MS}}]
