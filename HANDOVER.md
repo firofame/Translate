@@ -1,12 +1,7 @@
 # Handover
 
-Async Python helper translating text to Malayalam with Gemini (uv project).
-
-## Decisions (why)
-
-- Default model `gemini-flash-lite-latest`: cheapest text model, per the global Gemini rule.
-- Prompts live in `prompts/` and are validated, so a typo fails fast instead of sending a bad prompt.
+What the code can't tell you: options we rejected, and why. The code already shows what we chose.
 
 ## Rejected options
 
-- None recorded yet. Add them here as they come up.
+- None recorded yet.
