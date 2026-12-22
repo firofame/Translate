@@ -126,10 +126,15 @@ async def convert_to_malayalam(
             raise TranslationError(f"Gemini request failed: {e}") from e
 
     result = (response.text or "").strip()
+    reason = _finish_reason(response)
     if not result:
-        reason = _finish_reason(response)
         logger.error("Gemini returned empty response (finish_reason=%s)", reason)
         raise TranslationError(f"Gemini returned empty response (finish_reason={reason})")
+
+    # Text that stopped early (e.g. MAX_TOKENS) looks complete but misses its end.
+    if reason not in (None, "STOP", "FINISH_REASON_UNSPECIFIED"):
+        logger.error("Gemini stopped early (finish_reason=%s)", reason)
+        raise TranslationError(f"translation is incomplete (finish_reason={reason})")
 
     logger.info("Translated text length: %d", len(result))
     return result
