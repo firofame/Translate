@@ -90,6 +90,26 @@ async def test_empty_response_reports_finish_reason():
         await app.convert_to_malayalam("hi", client=client)
 
 
+@pytest.mark.parametrize("name", ["MAX_TOKENS", "SAFETY", "RECITATION"])
+async def test_cut_off_translation_raises(name):
+    client = MagicMock()
+    candidate = SimpleNamespace(finish_reason=SimpleNamespace(name=name))
+    client.aio.models.generate_content = AsyncMock(
+        return_value=SimpleNamespace(text="പകുതി", candidates=[candidate])
+    )
+    with pytest.raises(app.TranslationError, match=f"incomplete.*{name}"):
+        await app.convert_to_malayalam("hi", client=client)
+
+
+async def test_finished_translation_is_returned():
+    client = MagicMock()
+    candidate = SimpleNamespace(finish_reason=SimpleNamespace(name="STOP"))
+    client.aio.models.generate_content = AsyncMock(
+        return_value=SimpleNamespace(text="മുഴുവൻ", candidates=[candidate])
+    )
+    assert await app.convert_to_malayalam("hi", client=client) == "മുഴുവൻ"
+
+
 def test_translation_error_is_runtime_error():
     # Callers that caught RuntimeError keep working.
     assert issubclass(app.TranslationError, RuntimeError)

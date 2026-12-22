@@ -22,7 +22,7 @@ text = await convert_to_malayalam(transcript, prompt="translate_khutbah")
 - Prompts live in `prompts/<name>.txt` (`translate` is the default).
 - The Gemini client is created lazily on first call, so importing never fails.
 - Transient errors (5xx, 429, timeouts) are retried twice with backoff.
-- Empty input raises `ValueError`; API failures and empty responses raise
+- Empty input raises `ValueError`; API failures, empty responses and translations cut short raise
   `TranslationError` (a `RuntimeError` subclass, so old `except RuntimeError` still works).
 - Override the model with `GEMINI_TRANSLATE_MODEL` (default `gemini-flash-lite-latest`).
 
