@@ -18,7 +18,8 @@ logger = logging.getLogger("bot.translate")
 
 PROMPTS_DIR = Path(__file__).parent / "prompts"
 DEFAULT_PROMPT = "translate"
-MODEL = os.getenv("GEMINI_TRANSLATE_MODEL", "gemini-flash-lite-latest")
+MODEL = os.getenv("GEMINI_TRANSLATE_MODEL", "gemini-helium")
+FALLBACK_MODEL = os.getenv("GEMINI_TRANSLATE_FALLBACK_MODEL", "gemini-flash-lite-latest")
 TIMEOUT_MS = 120_000
 MAX_RETRIES = 2
 RETRY_BASE_DELAY = 2.0
@@ -117,27 +118,47 @@ async def convert_to_malayalam(
     client = client or get_client()
     contents = [system_prompt, f"Input Text to Convert:\n\n{text}"]
 
-    logger.info("Translating text: text_len=%d prompt=%s", len(text), prompt)
-    for attempt in range(max_retries + 1):
-        try:
-            response = await client.aio.models.generate_content(
-                model=MODEL, contents=contents, config=CONFIG
-            )
-            break
-        except Exception as e:
-            if attempt < max_retries and _is_retryable(e):
-                delay = RETRY_BASE_DELAY * 2**attempt
-                logger.warning(
-                    "Gemini call failed (%s), retry %d/%d in %.0fs",
-                    e,
-                    attempt + 1,
-                    max_retries,
-                    delay,
+    models = [MODEL]
+    if FALLBACK_MODEL and FALLBACK_MODEL != MODEL and max_retries > 0:
+        models.append(FALLBACK_MODEL)
+
+    logger.info("Translating text: text_len=%d prompt=%s model=%s", len(text), prompt, MODEL)
+    response = None
+    for idx, model in enumerate(models):
+        is_fallback_available = idx < len(models) - 1
+        attempts = 1 if is_fallback_available else max_retries + 1
+        for attempt in range(attempts):
+            try:
+                response = await client.aio.models.generate_content(
+                    model=model, contents=contents, config=CONFIG
                 )
-                await asyncio.sleep(delay)
-                continue
-            logger.error("Gemini call failed: %s", e)
-            raise TranslationError(f"Gemini request failed: {e}") from e
+                break
+            except Exception as e:
+                if _is_retryable(e):
+                    if attempt < attempts - 1:
+                        delay = RETRY_BASE_DELAY * 2**attempt
+                        logger.warning(
+                            "Gemini call failed (%s, model=%s), retry %d/%d in %.0fs",
+                            e,
+                            model,
+                            attempt + 1,
+                            attempts - 1,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    if is_fallback_available:
+                        logger.warning(
+                            "Gemini primary %s failed (%s); falling back to %s",
+                            model,
+                            e,
+                            models[idx + 1],
+                        )
+                        break
+                logger.error("Gemini call failed (model=%s): %s", model, e)
+                raise TranslationError(f"Gemini request failed: {e}") from e
+        if response is not None:
+            break
 
     result = (response.text or "").strip()
     reason = _finish_reason(response)
