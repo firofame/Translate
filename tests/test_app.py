@@ -124,14 +124,16 @@ def test_translation_error_is_runtime_error():
         TimeoutError(),
     ],
 )
-async def test_transient_errors_are_retried(exc, no_sleep):
+async def test_transient_errors_are_retried(exc, no_sleep, monkeypatch):
+    monkeypatch.setattr(app, "FALLBACK_MODEL", "")
     client = make_client(exc, "ശരി")
     assert await app.convert_to_malayalam("ok", client=client) == "ശരി"
     assert client.aio.models.generate_content.await_count == 2
     no_sleep.assert_awaited_once_with(app.RETRY_BASE_DELAY)
 
 
-async def test_retries_exhausted(no_sleep):
+async def test_retries_exhausted(no_sleep, monkeypatch):
+    monkeypatch.setattr(app, "FALLBACK_MODEL", "")
     err = errors.ServerError(500, {"error": {"message": "boom"}})
     client = make_client(err, err, err)
     with pytest.raises(app.TranslationError) as info:
@@ -139,6 +141,17 @@ async def test_retries_exhausted(no_sleep):
     assert info.value.__cause__ is err
     assert client.aio.models.generate_content.await_count == 3
     assert [c.args[0] for c in no_sleep.await_args_list] == [2.0, 4.0]
+
+
+async def test_primary_retryable_falls_back_to_fallback_model(no_sleep, monkeypatch):
+    monkeypatch.setattr(app, "MODEL", "gemini-helium")
+    monkeypatch.setattr(app, "FALLBACK_MODEL", "gemini-flash-lite-latest")
+    err = errors.ClientError(429, {"error": {"message": "quota"}})
+    client = make_client(err, "ശരി")
+    assert await app.convert_to_malayalam("ok", client=client) == "ശരി"
+    models_called = [c.kwargs["model"] for c in client.aio.models.generate_content.await_args_list]
+    assert models_called == ["gemini-helium", "gemini-flash-lite-latest"]
+    no_sleep.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -269,7 +282,8 @@ async def test_empty_response_without_candidates():
         await app.convert_to_malayalam("hi", client=client)
 
 
-async def test_client_error_408_is_retried(no_sleep):
+async def test_client_error_408_is_retried(no_sleep, monkeypatch):
+    monkeypatch.setattr(app, "FALLBACK_MODEL", "")
     err = errors.ClientError(408, {"error": {"message": "request timeout"}})
     client = make_client(err, "ശരി")
     assert await app.convert_to_malayalam("ok", client=client) == "ശരി"

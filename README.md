@@ -25,7 +25,7 @@ text = await convert_to_malayalam(transcript, prompt="translate_khutbah")
 - Transient errors (5xx, 429, timeouts) are retried twice with backoff.
 - Empty input raises `ValueError`; API failures, empty responses and translations cut short raise
   `TranslationError` (a `RuntimeError` subclass, so old `except RuntimeError` still works).
-- Override the model with `GEMINI_TRANSLATE_MODEL` (default `gemini-flash-lite-latest`).
+- Override the models with `GEMINI_TRANSLATE_MODEL` (default `gemini-helium`) and `GEMINI_TRANSLATE_FALLBACK_MODEL` (default `gemini-flash-lite-latest`).
 
 ## Development
 
