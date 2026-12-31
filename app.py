@@ -63,9 +63,23 @@ def get_client() -> genai.Client:
     """Create the Gemini client lazily so importing this module never fails."""
     global _client
     if _client is None:
-        if not os.getenv("GOOGLE_API_KEY") and not os.getenv("GEMINI_API_KEY"):
-            raise TranslationError("No GOOGLE_API_KEY or GEMINI_API_KEY set")
-        _client = genai.Client(http_options={"timeout": TIMEOUT_MS})
+        gateway_url = os.getenv("GEMINI_GATEWAY_URL", "").strip().rstrip("/")
+        gateway_token = os.getenv("GEMINI_GATEWAY_TOKEN", "").strip()
+        if gateway_url and gateway_token:
+            _client = genai.Client(
+                api_key=gateway_token,
+                http_options={"base_url": gateway_url, "timeout": TIMEOUT_MS},
+            )
+        elif gateway_url or gateway_token:
+            raise TranslationError(
+                "Both GEMINI_GATEWAY_URL and GEMINI_GATEWAY_TOKEN must be set to use the gateway"
+            )
+        elif os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"):
+            _client = genai.Client(http_options={"timeout": TIMEOUT_MS})
+        else:
+            raise TranslationError(
+                "Set GEMINI_GATEWAY_URL + GEMINI_GATEWAY_TOKEN, or GOOGLE_API_KEY / GEMINI_API_KEY"
+            )
     return _client
 
 

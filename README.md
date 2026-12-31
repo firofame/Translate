@@ -5,7 +5,8 @@ Async helper that translates text to Malayalam with Gemini. Requires Python 3.11
 
 ```sh
 uv sync
-export GEMINI_API_KEY=...   # or GOOGLE_API_KEY
+export GEMINI_GATEWAY_URL=... GEMINI_GATEWAY_TOKEN=...   # preferred (rotates keys)
+# or: export GEMINI_API_KEY=...   # or GOOGLE_API_KEY
 uv run python app.py "Peace be upon you."
 echo "Long transcript..." | uv run python app.py --prompt translate_khutbah
 ```

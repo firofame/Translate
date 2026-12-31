@@ -154,19 +154,55 @@ async def test_non_retryable_errors_fail_fast(exc, no_sleep):
 
 
 def test_get_client_requires_api_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("GEMINI_GATEWAY_TOKEN", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    with pytest.raises(app.TranslationError, match="API_KEY"):
+    with pytest.raises(app.TranslationError, match="GEMINI_GATEWAY_URL.*API_KEY"):
         app.get_client()
 
 
 def test_get_client_is_lazy_and_cached(monkeypatch):
+    monkeypatch.delenv("GEMINI_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("GEMINI_GATEWAY_TOKEN", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     created = []
     monkeypatch.setattr(app.genai, "Client", lambda **kw: created.append(kw) or object())
     assert app.get_client() is app.get_client()
     assert created == [{"http_options": {"timeout": app.TIMEOUT_MS}}]
+
+
+def test_get_client_prefers_gateway(monkeypatch):
+    monkeypatch.setenv("GEMINI_GATEWAY_URL", "https://gateway.example/")
+    monkeypatch.setenv("GEMINI_GATEWAY_TOKEN", "gw-tok")
+    monkeypatch.setenv("GEMINI_API_KEY", "direct-key")
+    created = []
+    monkeypatch.setattr(app.genai, "Client", lambda **kw: created.append(kw) or object())
+    assert app.get_client() is app.get_client()
+    assert created == [
+        {
+            "api_key": "gw-tok",
+            "http_options": {
+                "base_url": "https://gateway.example",
+                "timeout": app.TIMEOUT_MS,
+            },
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("url", "token"),
+    [("https://gateway.example", ""), ("", "gw-tok")],
+)
+def test_get_client_rejects_partial_gateway_config(monkeypatch, url, token):
+    monkeypatch.setenv("GEMINI_GATEWAY_URL", url)
+    monkeypatch.setenv("GEMINI_GATEWAY_TOKEN", token)
+    with pytest.raises(
+        app.TranslationError,
+        match="Both GEMINI_GATEWAY_URL and GEMINI_GATEWAY_TOKEN",
+    ):
+        app.get_client()
 
 
 async def test_uses_default_client(monkeypatch):
@@ -259,6 +295,8 @@ async def test_no_retries_when_max_retries_zero(no_sleep):
 
 
 def test_get_client_accepts_google_api_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("GEMINI_GATEWAY_TOKEN", raising=False)
     monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     created = []
