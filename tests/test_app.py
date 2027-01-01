@@ -1,5 +1,6 @@
 """Tests for app.py. The Gemini client is always mocked; no network calls."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -30,6 +31,9 @@ def no_sleep(monkeypatch):
 @pytest.fixture(autouse=True)
 def reset_client(monkeypatch):
     monkeypatch.setattr(app, "_client", None)
+    app._clients_by_loop.clear()
+    yield
+    app._clients_by_loop.clear()
 
 
 async def test_translate_success_strips_and_sends_prompt():
@@ -37,16 +41,18 @@ async def test_translate_success_strips_and_sends_prompt():
     assert await app.convert_to_malayalam("Peace", client=client) == "സമാധാനം"
     kwargs = client.aio.models.generate_content.await_args.kwargs
     assert kwargs["model"] == app.MODEL
-    assert kwargs["contents"] == [app.SYSTEM_PROMPT, "Input Text to Convert:\n\nPeace"]
-    assert kwargs["config"] is app.CONFIG
+    assert kwargs["contents"] == "Input Text to Convert:\n\nPeace"
+    assert kwargs["config"].system_instruction == app.SYSTEM_PROMPT
+    assert kwargs["config"].thinking_config == app.CONFIG.thinking_config
 
 
 async def test_translate_khutbah_prompt():
     client = make_client("ഖുത്ബ")
     await app.convert_to_malayalam("text", prompt="translate_khutbah", client=client)
-    contents = client.aio.models.generate_content.await_args.kwargs["contents"]
-    assert contents[0] == app.load_prompt("translate_khutbah")
-    assert contents[0] != app.SYSTEM_PROMPT
+    kwargs = client.aio.models.generate_content.await_args.kwargs
+    system_instruction = kwargs["config"].system_instruction
+    assert system_instruction == app.load_prompt("translate_khutbah")
+    assert system_instruction != app.SYSTEM_PROMPT
 
 
 @pytest.mark.parametrize("text", ["", "   \n\t"])
@@ -240,7 +246,7 @@ def test_main_reads_stdin(monkeypatch, capsys):
     monkeypatch.setattr(app.sys, "stdin", SimpleNamespace(read=lambda: "from stdin"))
     assert app.main(["-p", "translate_khutbah"]) == 0
     contents = client.aio.models.generate_content.await_args.kwargs["contents"]
-    assert contents[1].endswith("from stdin")
+    assert contents.endswith("from stdin")
 
 
 def test_main_reports_errors(monkeypatch, capsys):
@@ -317,3 +323,24 @@ def test_get_client_accepts_google_api_key(monkeypatch):
     monkeypatch.setattr(app.genai, "Client", lambda **kw: created.append(kw) or object())
     assert app.get_client() is not None
     assert created == [{"http_options": {"timeout": app.TIMEOUT_MS}}]
+
+
+def test_get_client_is_cached_per_event_loop(monkeypatch):
+    monkeypatch.delenv("GEMINI_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("GEMINI_GATEWAY_TOKEN", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    created = []
+    monkeypatch.setattr(
+        app.genai, "Client", lambda **kw: (c := object()) and (created.append(c) or c)
+    )
+
+    async def get_twice():
+        return app.get_client(), app.get_client()
+
+    first_a, first_b = asyncio.run(get_twice())
+    second_a, second_b = asyncio.run(get_twice())
+    assert first_a is first_b
+    assert second_a is second_b
+    assert first_a is not second_a
+    assert len(created) == 2

@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import sys
+import weakref
 from functools import lru_cache
 from pathlib import Path
 
@@ -58,30 +59,44 @@ def available_prompts() -> list[str]:
 SYSTEM_PROMPT = load_prompt(DEFAULT_PROMPT)
 
 _client: genai.Client | None = None
+_clients_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, genai.Client] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _build_client() -> genai.Client:
+    gateway_url = os.getenv("GEMINI_GATEWAY_URL", "").strip().rstrip("/")
+    gateway_token = os.getenv("GEMINI_GATEWAY_TOKEN", "").strip()
+    if gateway_url and gateway_token:
+        return genai.Client(
+            api_key=gateway_token,
+            http_options={"base_url": gateway_url, "timeout": TIMEOUT_MS},
+        )
+    if gateway_url or gateway_token:
+        raise TranslationError(
+            "Both GEMINI_GATEWAY_URL and GEMINI_GATEWAY_TOKEN must be set to use the gateway"
+        )
+    if os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"):
+        return genai.Client(http_options={"timeout": TIMEOUT_MS})
+    raise TranslationError(
+        "Set GEMINI_GATEWAY_URL + GEMINI_GATEWAY_TOKEN, or GOOGLE_API_KEY / GEMINI_API_KEY"
+    )
 
 
 def get_client() -> genai.Client:
-    """Create the Gemini client lazily so importing this module never fails."""
+    """Create the Gemini client lazily, cached per running event loop."""
     global _client
-    if _client is None:
-        gateway_url = os.getenv("GEMINI_GATEWAY_URL", "").strip().rstrip("/")
-        gateway_token = os.getenv("GEMINI_GATEWAY_TOKEN", "").strip()
-        if gateway_url and gateway_token:
-            _client = genai.Client(
-                api_key=gateway_token,
-                http_options={"base_url": gateway_url, "timeout": TIMEOUT_MS},
-            )
-        elif gateway_url or gateway_token:
-            raise TranslationError(
-                "Both GEMINI_GATEWAY_URL and GEMINI_GATEWAY_TOKEN must be set to use the gateway"
-            )
-        elif os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"):
-            _client = genai.Client(http_options={"timeout": TIMEOUT_MS})
-        else:
-            raise TranslationError(
-                "Set GEMINI_GATEWAY_URL + GEMINI_GATEWAY_TOKEN, or GOOGLE_API_KEY / GEMINI_API_KEY"
-            )
-    return _client
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        if _client is None:
+            _client = _build_client()
+        return _client
+    client = _clients_by_loop.get(loop)
+    if client is None:
+        client = _build_client()
+        _clients_by_loop[loop] = client
+    return client
 
 
 def _is_retryable(exc: Exception) -> bool:
@@ -116,7 +131,11 @@ async def convert_to_malayalam(
 
     system_prompt = load_prompt(prompt)
     client = client or get_client()
-    contents = [system_prompt, f"Input Text to Convert:\n\n{text}"]
+    contents = f"Input Text to Convert:\n\n{text}"
+    config = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        thinking_config=CONFIG.thinking_config,
+    )
 
     models = [MODEL]
     if FALLBACK_MODEL and FALLBACK_MODEL != MODEL and max_retries > 0:
@@ -130,7 +149,7 @@ async def convert_to_malayalam(
         for attempt in range(attempts):
             try:
                 response = await client.aio.models.generate_content(
-                    model=model, contents=contents, config=CONFIG
+                    model=model, contents=contents, config=config
                 )
                 break
             except Exception as e:
